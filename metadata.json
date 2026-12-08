@@ -1,0 +1,6 @@
+{
+  "name": "Paper2Push",
+  "description": "Autonomous Capstone Ideation & Research Reproducibility Engine powered by a 5-stage LangGraph FSM with Human-in-the-Loop blueprint approval and self-healing execution sandbox.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

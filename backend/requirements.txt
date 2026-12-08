@@ -1,0 +1,14 @@
+fastapi==0.115.8
+uvicorn[standard]==0.34.0
+langgraph==0.2.72
+langchain-core==0.3.34
+google-genai==1.2.0
+dropbox==12.0.2
+PyMuPDF==1.25.3
+httpx==0.28.1
+docker==7.1.0
+PyGithub==2.6.0
+pydantic==2.10.6
+python-multipart==0.0.20
+torch==2.6.0
+numpy==2.2.2

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { BookOpen, Play } from 'lucide-react';
 import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import { PipelineStepper } from './components/PipelineStepper';
 import { HitlReviewPanel } from './components/HitlReviewPanel';
@@ -72,7 +73,7 @@ export default function App() {
           setArtifactState(msg.state);
         }
       } catch {
-        // Ignore malformed frames
+        return;
       }
     };
 
@@ -104,11 +105,15 @@ export default function App() {
 
   const handleStartPipeline = async () => {
     if (documents.length === 0 && !dropboxPath.trim()) {
-      setValidationError('Please upload at least one reference PDF/note or specify a Dropbox folder path.');
+      setValidationError(
+        'Please upload at least one reference PDF/note or specify a Dropbox folder path.'
+      );
       return;
     }
     if (selectedSkills.length === 0) {
-      setValidationError('Please select at least one technical skill tag for combinatorial capability matching.');
+      setValidationError(
+        'Please select at least one technical skill tag for combinatorial capability matching.'
+      );
       return;
     }
 
@@ -187,7 +192,9 @@ export default function App() {
       });
       const data = await response.json();
       if (!response.ok) {
-        setPushMessage(data.error || 'Provide a valid GitHub PAT in the left panel to push directly.');
+        setPushMessage(
+          data.error || 'Provide a valid GitHub PAT in the left panel to push directly.'
+        );
       } else if (data.github_repo_url) {
         setArtifactState(data.state);
         setPushMessage(`Successfully pushed verified repository to ${data.github_repo_url}`);
@@ -199,19 +206,28 @@ export default function App() {
     }
   };
 
+  const matchedSkillsFromBlueprints = Array.from(
+    new Set(
+      artifactState.proposed_blueprints.flatMap((bp) => bp.tech_stack_combination)
+    )
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100">
-      <header className="flex items-center justify-between gap-8 border-b border-slate-800 bg-slate-950 px-6 py-4">
+    <div className="min-h-screen flex flex-col bg-[#EDF5F9] text-[#0B2031]">
+      <header className="flex items-center justify-between gap-8 border-b border-[#B7D3E3] bg-[#DFEDF5] px-6 py-3.5">
         <a
           href="#top"
-          className="text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0"
+          className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#0B2031] whitespace-nowrap shrink-0"
         >
-          Paper2Push
+          <span className="flex h-7 w-7 items-center justify-center rounded-sm border border-[#0B3C5D] bg-[#0B3C5D] text-[#F7FBFE]">
+            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+          </span>
+          <span>Paper2Push</span>
         </a>
 
         <nav
           aria-label="Workspace Sections"
-          className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400"
+          className="hidden md:flex items-center gap-2"
         >
           <a
             href="#novelty-gate"
@@ -219,9 +235,13 @@ export default function App() {
               e.preventDefault();
               setActiveSection('overview');
             }}
-            className="hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
+            className={`rounded-sm px-3 py-1 font-mono text-xs font-semibold tracking-wider uppercase transition-colors whitespace-nowrap shrink-0 ${
+              activeSection === 'overview'
+                ? 'border border-[#B7D3E3] bg-[#D2E6F2] text-[#0B2031]'
+                : 'text-[#3F637A] hover:text-[#0B2031]'
+            }`}
           >
-            Novelty Auditor
+            01. Novelty Auditor
           </a>
           <a
             href="#hitl-blueprints"
@@ -229,9 +249,13 @@ export default function App() {
               e.preventDefault();
               setActiveSection('blueprint');
             }}
-            className="hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
+            className={`rounded-sm px-3 py-1 font-mono text-xs font-semibold tracking-wider uppercase transition-colors whitespace-nowrap shrink-0 ${
+              activeSection === 'blueprint'
+                ? 'border border-[#B7D3E3] bg-[#D2E6F2] text-[#0B2031]'
+                : 'text-[#3F637A] hover:text-[#0B2031]'
+            }`}
           >
-            Blueprint Gate
+            02. Blueprint Gate
           </a>
           <a
             href="#sandbox-code"
@@ -239,20 +263,17 @@ export default function App() {
               e.preventDefault();
               setActiveSection('code');
             }}
-            className="hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
+            className={`rounded-sm px-3 py-1 font-mono text-xs font-semibold tracking-wider uppercase transition-colors whitespace-nowrap shrink-0 ${
+              activeSection === 'code'
+                ? 'border border-[#B7D3E3] bg-[#D2E6F2] text-[#0B2031]'
+                : 'text-[#3F637A] hover:text-[#0B2031]'
+            }`}
           >
-            Code & Sandbox
+            03. Code &amp; Sandbox
           </a>
-          <a
-            href="#reproducibility-audit"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveSection('code');
-            }}
-            className="hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
-          >
-            Audit Scorecard
-          </a>
+          <span className="editorial-pill px-2.5 py-1 whitespace-nowrap shrink-0">
+            {artifactState.sandbox_passed ? 'SANDBOX: VERIFIED' : 'SANDBOX: READY'}
+          </span>
         </nav>
 
         <div className="flex items-center gap-3 shrink-0">
@@ -260,9 +281,12 @@ export default function App() {
             type="button"
             onClick={handleStartPipeline}
             disabled={isBusy}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+            className="editorial-btn-primary inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
           >
-            {artifactState.stage === 'idle' ? 'Run Novelty Audit' : 'Re-Run Novelty Audit'}
+            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>
+              {artifactState.stage === 'idle' ? 'Run Novelty Audit' : 'Re-Run Novelty Audit'}
+            </span>
           </button>
         </div>
       </header>
@@ -270,9 +294,10 @@ export default function App() {
       <PipelineStepper
         stage={artifactState.stage}
         healingAttempt={artifactState.healing_attempt}
+        healingHistory={artifactState.healing_history}
       />
 
-      <div className="flex flex-1 flex-col lg:flex-row">
+      <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col lg:flex-row">
         <WorkspaceSidebar
           dropboxPath={dropboxPath}
           setDropboxPath={setDropboxPath}
@@ -281,6 +306,7 @@ export default function App() {
           githubToken={githubToken}
           setGithubToken={setGithubToken}
           selectedSkills={selectedSkills}
+          matchedSkills={matchedSkillsFromBlueprints}
           onToggleSkill={handleToggleSkill}
           onAddCustomSkill={handleAddCustomSkill}
           documents={documents}
@@ -291,33 +317,48 @@ export default function App() {
           validationError={validationError}
         />
 
-        <main className="flex-1 p-6 space-y-6 overflow-y-auto">
+        <main className="flex-1 space-y-6 p-6 overflow-x-hidden">
           {artifactState.stage === 'idle' && (
-            <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-6">
+            <div className="editorial-card p-6">
               <div className="max-w-3xl">
-                <h1 className="text-2xl font-bold tracking-tight text-slate-100 text-balance">
-                  Autonomous Capstone Ideation & Research Reproducibility Engine
+                <span className="editorial-pill inline-block px-2.5 py-0.5">
+                  DETERMINISTIC 5-STAGE LANGGRAPH FSM · WATER &amp; SKY EDITION
+                </span>
+                <h1 className="mt-3 text-2xl font-bold tracking-tight text-[#0B2031] text-balance sm:text-3xl">
+                  Autonomous Capstone Ideation &amp; Research Reproducibility Engine
                 </h1>
-                <p className="mt-2 text-sm text-slate-300 leading-relaxed">
-                  Turn dumped Dropbox reference PDFs and rough notes into novel, empirically verified PyTorch repositories. Paper2Push executes a deterministic 5-stage LangGraph Finite State Machine with a shared <code className="text-indigo-300">ArtifactState</code> Blackboard, pauses at a Human-in-the-Loop checkpoint for combinatorial tech-stack upgrades, and self-heals <code className="text-indigo-300">python train.py --dry-run</code> inside an isolated sandbox.
+                <p className="mt-2.5 text-sm text-[#3F637A] leading-relaxed">
+                  Turn dumped Dropbox reference PDFs and rough notes into novel, empirically verified PyTorch repositories. Paper2Push orchestrates a 5-stage LangGraph Finite State Machine over a shared{' '}
+                  <code className="font-mono font-semibold text-[#0284C7]">ArtifactState</code>{' '}
+                  Blackboard, pauses at a Human-in-the-Loop checkpoint for combinatorial tech-stack upgrades, and self-heals{' '}
+                  <code className="font-mono font-semibold text-[#0284C7]">python train.py --dry-run</code>{' '}
+                  inside an isolated sandbox.
                 </p>
 
-                <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3 text-xs">
-                  <div className="rounded-lg border border-slate-800 bg-slate-950 p-3.5">
-                    <div className="font-semibold text-slate-100">01. Novelty & Overlap Audit</div>
-                    <p className="mt-1 text-slate-400">
-                      Extracts mathematical formulations with PyMuPDF and cross-checks Semantic Scholar & GitHub Search APIs.
+                <div className="mt-5 grid grid-cols-1 divide-y divide-[#B7D3E3] border border-[#B7D3E3] bg-[#EDF5F9] sm:grid-cols-3 sm:divide-x sm:divide-y-0 text-xs">
+                  <div className="p-4">
+                    <div className="font-mono text-xs font-semibold uppercase tracking-wider text-[#0284C7]">
+                      01. Novelty &amp; Overlap Audit
+                    </div>
+                    <p className="mt-1.5 text-[#3F637A]">
+                      Extracts mathematical formulations with PyMuPDF and cross-checks Semantic Scholar &amp; GitHub Search APIs.
                     </p>
                   </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950 p-3.5">
-                    <div className="font-semibold text-slate-100">02. HITL Combinatorial Gate</div>
-                    <p className="mt-1 text-slate-400">
-                      Matches baseline gaps against your declared skill tags and pauses at <code className="text-amber-300">interrupt_before</code> for approval.
+                  <div className="p-4">
+                    <div className="font-mono text-xs font-semibold uppercase tracking-wider text-[#0369A1]">
+                      02. HITL Combinatorial Gate
+                    </div>
+                    <p className="mt-1.5 text-[#3F637A]">
+                      Matches baseline gaps against your declared skill tags and pauses at{' '}
+                      <code className="font-mono font-semibold text-[#0369A1]">interrupt_before</code>{' '}
+                      for approval.
                     </p>
                   </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950 p-3.5">
-                    <div className="font-semibold text-slate-100">03. Self-Healing Dry-Run</div>
-                    <p className="mt-1 text-slate-400">
+                  <div className="p-4">
+                    <div className="font-mono text-xs font-semibold uppercase tracking-wider text-[#0D7A6C]">
+                      03. Self-Healing Dry-Run
+                    </div>
+                    <p className="mt-1.5 text-[#3F637A]">
                       Synthesizes Mahalanobis-separated Gaussian clusters, patches Type I–IV tracebacks, and verifies monotonic loss decrease.
                     </p>
                   </div>
@@ -349,6 +390,7 @@ export default function App() {
               onPushToGitHub={handlePushToGitHub}
               isPushingGitHub={isPushingGitHub}
               pushMessage={pushMessage}
+              overlapPercentage={artifactState.novelty_report?.overlap_percentage}
             />
           </section>
         </main>

@@ -1,11 +1,14 @@
 export interface ExistingWorkItem {
-  source: 'Semantic Scholar' | 'GitHub';
+  source: 'arXiv' | 'Semantic Scholar' | 'GitHub';
   title: string;
   url: string;
   year_or_stars: string;
   summary: string;
   solved_aspects: string;
   technical_gap: string;
+  authors?: string;
+  language?: string;
+  overlap_score?: number;
 }
 
 export interface NoveltyReport {
@@ -16,6 +19,7 @@ export interface NoveltyReport {
   existing_works: ExistingWorkItem[];
   unsolved_gaps: string[];
   overlap_percentage: number;
+  source_status?: Record<string, string>;
 }
 
 export interface ProjectBlueprint {
@@ -28,6 +32,10 @@ export interface ProjectBlueprint {
   dataset_strategy: string;
   evaluation_metrics: string[];
   summary_markdown: string;
+  input_shape?: string;
+  output_classes?: string;
+  architecture_summary?: string;
+  stack_overlap_ratio?: number;
 }
 
 export interface HealingRecord {
@@ -54,6 +62,8 @@ export interface AuditScorecard {
   trainable_parameters: number;
   epoch_losses: EpochLoss[];
   healing_attempts_used: number;
+  build_passed?: boolean;
+  execution_time_sec?: number;
 }
 
 export type PipelineStage =
@@ -125,7 +135,11 @@ export function parseDryRunLossLogs(stdoutText: string): {
     if (line.startsWith('{') && line.endsWith('}')) {
       try {
         const parsed = JSON.parse(line);
-        if (typeof parsed.epoch === 'number' && typeof parsed.loss === 'number' && !Number.isNaN(parsed.loss)) {
+        if (
+          typeof parsed.epoch === 'number' &&
+          typeof parsed.loss === 'number' &&
+          !Number.isNaN(parsed.loss)
+        ) {
           epochLosses.push({ epoch: parsed.epoch, loss: parsed.loss });
         }
         if (typeof parsed.trainable_params === 'number') {
@@ -152,18 +166,79 @@ export function isMonotonicDecreasing(losses: EpochLoss[]): boolean {
   return true;
 }
 
+const STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'that',
+  'this',
+  'from',
+  'using',
+  'into',
+  'your',
+  'model',
+]);
+
+export function tokenizeText(text: string): string[] {
+  return (text.toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter((w) => !STOP_WORDS.has(w));
+}
+
+export function computeTextOverlap(referenceText: string, candidateText: string): number {
+  const refTokens = tokenizeText(referenceText);
+  const candTokens = tokenizeText(candidateText);
+  if (refTokens.length === 0 || candTokens.length === 0) return 0;
+
+  const refCounts = new Map<string, number>();
+  for (const t of refTokens) refCounts.set(t, (refCounts.get(t) || 0) + 1);
+
+  const candCounts = new Map<string, number>();
+  for (const t of candTokens) candCounts.set(t, (candCounts.get(t) || 0) + 1);
+
+  let dot = 0;
+  let normRef = 0;
+  let normCand = 0;
+  for (const v of refCounts.values()) normRef += v * v;
+  for (const v of candCounts.values()) normCand += v * v;
+  for (const [k, v] of refCounts.entries()) {
+    const cv = candCounts.get(k);
+    if (cv) dot += v * cv;
+  }
+
+  const denom = Math.sqrt(normRef) * Math.sqrt(normCand);
+  if (denom === 0) return 0;
+  return Math.round(Math.min(98, Math.max(5, (dot / denom) * 100)) * 10) / 10;
+}
+
+export function computeStackOverlap(planStack: string[], userSkills: string[]): number {
+  const planSet = new Set(planStack.map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const userSet = new Set(userSkills.map((s) => s.trim().toLowerCase()).filter(Boolean));
+  if (planSet.size === 0) return 0;
+  let matches = 0;
+  for (const item of planSet) {
+    if (userSet.has(item)) matches += 1;
+  }
+  return Math.round((matches / planSet.size) * 1000) / 1000;
+}
+
 export function calculateCompositeScorecard(params: {
   existingWorksCount: number;
   unsolvedGapsCount: number;
   healingAttemptsUsed: number;
   epochLosses: EpochLoss[];
   trainableParameters: number;
+  buildPassed?: boolean;
+  executionTimeSec?: number;
 }): AuditScorecard {
-  const monotonic = isMonotonicDecreasing(params.epochLosses);
-  const noveltyCoverage = Math.min(98, 78 + params.unsolvedGapsCount * 5 + Math.min(8, params.existingWorksCount));
-  const buildStability = Math.max(65, 100 - params.healingAttemptsUsed * 7);
-  const convergence = monotonic ? 96 : 64;
-  const paramIntegrity = params.trainableParameters >= 500 ? 95 : 70;
+  const buildPassed = params.buildPassed ?? true;
+  const monotonic = buildPassed && isMonotonicDecreasing(params.epochLosses);
+  const noveltyCoverage = Math.min(
+    98,
+    68 + params.unsolvedGapsCount * 5 + Math.min(12, params.existingWorksCount * 2)
+  );
+  const buildStability = buildPassed ? Math.max(65, 100 - params.healingAttemptsUsed * 7) : 0;
+  const convergence = buildPassed ? (monotonic ? 96 : 64) : 0;
+  const paramIntegrity = buildPassed ? (params.trainableParameters >= 500 ? 95 : 70) : 0;
 
   const compositeIndex = Math.round(
     noveltyCoverage * 0.3 +
@@ -182,6 +257,8 @@ export function calculateCompositeScorecard(params: {
     trainable_parameters: params.trainableParameters,
     epoch_losses: params.epochLosses,
     healing_attempts_used: params.healingAttemptsUsed,
+    build_passed: buildPassed,
+    execution_time_sec: params.executionTimeSec,
   };
 }
 
@@ -189,49 +266,118 @@ export function combineBaselineWithSkills(
   baselineMethods: string[],
   studentSkills: string[]
 ): ProjectBlueprint[] {
-  const skills = studentSkills.length > 0 ? studentSkills : ['Python', 'PyTorch', 'YOLO', 'FastAPI'];
-  const base0 = baselineMethods[0] || 'OpenCV Haar Cascade Detection';
-  const base1 = baselineMethods[1] || 'Static Frame Thresholding';
-  const base2 = baselineMethods[2] || 'Single-Node Offline Inference';
+  const skills = studentSkills.length > 0 ? studentSkills : ['Python', 'PyTorch', 'FastAPI'];
+  const base0 = baselineMethods[0] || 'Single-script baseline';
+  const base1 = baselineMethods[1] || 'Static threshold classifier';
+  const base2 = baselineMethods[2] || 'Unverified training loop';
 
   const hasYolo = skills.some((s) => s.toLowerCase().includes('yolo'));
   const hasFastApi = skills.some((s) => s.toLowerCase().includes('fastapi'));
   const hasTransformers = skills.some((s) => s.toLowerCase().includes('transformer'));
-  const hasEsp32 = skills.some((s) => s.toLowerCase().includes('esp32'));
+  const hasOpencv = skills.some((s) => s.toLowerCase().includes('opencv'));
+
+  const primaryStack = skills.slice(0, 4);
+  const ratio = computeStackOverlap(primaryStack, skills);
+
+  const bp1Title = hasYolo
+    ? `YOLOv11 Feature Classifier with ${hasFastApi ? 'FastAPI' : 'REST'} Verification`
+    : `Residual MLP Classifier with ${hasFastApi ? 'FastAPI' : 'PyTorch'} Smoke Test`;
+
+  const bp2Title = hasTransformers
+    ? 'Compact Attention Encoder Classifier on CPU'
+    : 'Lightweight 1D ConvNet Feature Extractor & Classifier';
+
+  const bp3Title = hasOpencv
+    ? 'Compact 3-Block CNN Classifier with OpenCV Preprocessing'
+    : 'Two-Layer Bottleneck Classifier with AdamW Regularization';
 
   return [
     {
       id: 'bp-1',
       rank: 1,
-      title: `${hasYolo ? 'YOLOv11' : 'Multi-Scale Spatial'} Edge-Quantized Detection with Closed-Loop ${hasFastApi ? 'FastAPI' : 'REST'} Drift Telemetry`,
-      novelty_delta: `Upgrades baseline ${base0} by introducing real-time Mahalanobis out-of-distribution feature gating, dynamic quantization calibration, and asynchronous REST telemetry hooks.`,
-      tech_stack_combination: skills.slice(0, 4),
-      model_architecture: 'Dual-Branch Residual Feature Pyramid with Mahalanobis Covariance Attention Head',
-      dataset_strategy: 'Mahalanobis-separated multi-modal Gaussian feature clusters (distance delta >= 3.8 sigma) with synthetic occlusion masks.',
-      evaluation_metrics: ['mAP@0.5:0.95', 'Mahalanobis Separation Score', 'Sub-15ms Edge Latency'],
-      summary_markdown: `This blueprint replaces static ${base0} pipelines with an adaptive dual-branch architecture utilizing ${skills.join(', ')}.\n\nBy embedding a differentiable covariance regularizer directly into the bottleneck layer, the model achieves monotonic convergence on non-stationary synthetic distributions while streaming live telemetry metrics.`
+      title: bp1Title,
+      novelty_delta: `Replaces ${base0} with a modular PyTorch nn.Module, explicit tensor shape checks, and reproducible 3-epoch CPU verification.`,
+      tech_stack_combination: primaryStack,
+      model_architecture: 'ResidualMLPClassifier: Linear(32->64) -> 2x Residual ReLU Blocks -> Linear(64->4)',
+      architecture_summary: 'Linear projection with two residual ReLU blocks and LayerNorm',
+      input_shape: '(batch, 32)',
+      output_classes: '4 classes',
+      stack_overlap_ratio: ratio,
+      dataset_strategy: 'Diagonal-covariance synthetic Gaussian clusters matching (batch, 32) for fast CPU dry-run validation.',
+      evaluation_metrics: ['Cross-Entropy Loss', 'Classification Accuracy', 'CPU Dry-Run Time'],
+      summary_markdown: `Implements a clean, runnable PyTorch classifier replacing brittle ${base0} code.\n\nIncludes deterministic diagonal-covariance synthetic data generation so you can verify training and convergence on CPU in seconds before plugging in your real dataset.`,
     },
     {
       id: 'bp-2',
       rank: 2,
-      title: `${hasTransformers ? 'Cross-Attention Transformer' : 'Temporal Graph'} Fusion for Self-Calibrating Sensor Streams`,
-      novelty_delta: `Eliminates fragile manual calibration in ${base1} via learned cross-modal attention gates and synthetic distribution alignment.`,
-      tech_stack_combination: skills.slice(0, 4),
-      model_architecture: 'Lightweight Linear-Attention Encoder with Spectral Normalization and Residual Gating',
-      dataset_strategy: 'Temporally correlated synthetic tensor streams with controlled covariance shift across 4 separable classes.',
-      evaluation_metrics: ['Expected Calibration Error (ECE)', 'Macro F1-Score', 'Parameter Efficiency Ratio'],
-      summary_markdown: `Designed to overcome domain shift limitations observed in existing repositories using ${base1}.\n\nThe architecture pairs a spectral-normalized feature projector with a synthetic Mahalanobis cluster generator so reproducibility can be verified in zero-data environments.`
+      title: bp2Title,
+      novelty_delta: `Upgrades ${base1} with local sequence/feature convolutions and adaptive pooling that generalize across feature windows.`,
+      tech_stack_combination: primaryStack,
+      model_architecture: 'CompactConv1dNet: Conv1d(1->16, k=3) -> ReLU -> Conv1d(16->32, k=3) -> AdaptiveAvgPool1d -> Linear(32->4)',
+      architecture_summary: 'Two-stage 1D ConvNet with AdaptiveAvgPool1d and linear head',
+      input_shape: '(batch, 1, 32)',
+      output_classes: '4 classes',
+      stack_overlap_ratio: ratio,
+      dataset_strategy: 'Compact latent-to-sequence synthetic signal generator with independent per-feature Gaussian noise.',
+      evaluation_metrics: ['Cross-Entropy Loss', 'Macro F1-Score', 'Trainable Parameters'],
+      summary_markdown: `Designed to capture local correlations missed by ${base1} while keeping CPU training under 5 seconds.\n\nAdaptive average pooling ensures the classifier accepts variable sequence widths without manual reshaping.`,
     },
     {
       id: 'bp-3',
       rank: 3,
-      title: `Distributed ${hasEsp32 ? 'ESP32-Mesh & ' : ''}Low-Rank Adapter Pipeline for Resource-Constrained Inference`,
-      novelty_delta: `Re-architects ${base2} into a split-compute pipeline with low-rank adaptation (LoRA) layers and automated drift self-healing.`,
-      tech_stack_combination: skills.slice(0, 4),
-      model_architecture: 'Low-Rank Factorized Bottleneck Network with Gradient Norm Clipping',
-      dataset_strategy: 'High-dimensional synthetic Gaussian mixtures projected onto orthogonal latent manifolds.',
-      evaluation_metrics: ['Memory Footprint (MB)', 'Monotonic Loss Slope', 'Throughput (FPS)'],
-      summary_markdown: `Targets hardware-constrained deployment scenarios where monolithic ${base2} models fail.\n\nUses rank-factorized linear projections and deterministic synthetic data synthesis to guarantee rapid 3-epoch convergence.`
-    }
+      title: bp3Title,
+      novelty_delta: `Simplifies ${base2} into a minimal, well-regularized baseline with deterministic seeding and pinned dependencies.`,
+      tech_stack_combination: primaryStack,
+      model_architecture: 'BottleneckMLP: Linear(32->64) -> LayerNorm -> ReLU -> Dropout(0.1) -> Linear(64->4)',
+      architecture_summary: 'Normalized bottleneck MLP with AdamW weight decay',
+      input_shape: '(batch, 32)',
+      output_classes: '4 classes',
+      stack_overlap_ratio: ratio,
+      dataset_strategy: 'Balanced diagonal-covariance synthetic clusters with deterministic train batch shuffling.',
+      evaluation_metrics: ['Monotonic Loss Slope', 'Parameter Count', 'Dry-Run Exit Status'],
+      summary_markdown: `Provides a clean, minimal PyTorch baseline replacing ${base2}.\n\nFocuses on fast iteration, pinned requirements, and verified gradient flow without extra architectural overhead.`,
+    },
   ];
+}
+
+export function computeBlueprintScores(
+  blueprint: ProjectBlueprint,
+  studentSkills: string[],
+  baselineOverlapPct = 45
+): { noveltyScore: number; stackFitScore: number; combinedScore: number } {
+  const rankBonus = blueprint.rank === 1 ? 7 : blueprint.rank === 2 ? 3 : 0;
+  const noveltyScore = Math.max(
+    60,
+    Math.min(96, Math.round(92 - baselineOverlapPct * 0.25 + rankBonus))
+  );
+  const overlapRatio =
+    blueprint.stack_overlap_ratio ??
+    computeStackOverlap(blueprint.tech_stack_combination, studentSkills);
+  const stackFitScore = Math.round(overlapRatio * 100);
+  const combinedScore = Math.round(noveltyScore * 0.5 + stackFitScore * 0.5);
+
+  return { noveltyScore, stackFitScore, combinedScore };
+}
+
+export async function computeArtifactSha256(files: Record<string, string>): Promise<string> {
+  const entries = Object.keys(files)
+    .sort()
+    .map((key) => `${key}\n${files[key]}`)
+    .join('\n---\n');
+  if (!entries) {
+    return '0'.repeat(64);
+  }
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const encoded = new TextEncoder().encode(entries);
+    const hashBuffer = await crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(hashBuffer))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < entries.length; i++) {
+    h1 ^= entries.charCodeAt(i);
+    h1 = Math.imul(h1, 0x01000193);
+  }
+  return Math.abs(h1).toString(16).padStart(64, '0');
 }

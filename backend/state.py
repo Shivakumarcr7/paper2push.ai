@@ -1,5 +1,5 @@
 from typing import TypedDict, List, Dict, Optional, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 class ExistingWorkItem(BaseModel):
@@ -10,6 +10,9 @@ class ExistingWorkItem(BaseModel):
     summary: str
     solved_aspects: str
     technical_gap: str
+    authors: Optional[str] = None
+    language: Optional[str] = None
+    overlap_score: Optional[float] = None
 
 
 class NoveltyReport(BaseModel):
@@ -20,6 +23,7 @@ class NoveltyReport(BaseModel):
     existing_works: List[ExistingWorkItem]
     unsolved_gaps: List[str]
     overlap_percentage: float
+    source_status: Optional[Dict[str, str]] = None
 
 
 class ProjectBlueprint(BaseModel):
@@ -32,6 +36,10 @@ class ProjectBlueprint(BaseModel):
     dataset_strategy: str
     evaluation_metrics: List[str]
     summary_markdown: str
+    input_shape: Optional[str] = None
+    output_classes: Optional[str] = None
+    architecture_summary: Optional[str] = None
+    stack_overlap_ratio: Optional[float] = None
 
 
 class HealingRecord(BaseModel):
@@ -53,6 +61,8 @@ class AuditScorecard(BaseModel):
     trainable_parameters: int
     epoch_losses: List[Dict[str, float]]
     healing_attempts_used: int
+    build_passed: bool = True
+    execution_time_sec: Optional[float] = None
 
 
 class ArtifactState(TypedDict):

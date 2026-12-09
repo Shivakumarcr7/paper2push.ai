@@ -1,77 +1,67 @@
 @import "tailwindcss";
 
-@layer base {
-  body {
-    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-    background-color: #EDF5F9;
-    color: #0B2031;
-    overflow-x: hidden;
-  }
+:root {
+  --p2p-canvas: #EFECE4;
+  --p2p-chrome: #E5DFD0;
+  --p2p-surface: #F7F5EF;
+  --p2p-surface-elevated: #FBF9F4;
+  --p2p-border: #C6BFAF;
+  --p2p-border-subtle: #DCD6C8;
+  --p2p-ink: #191816;
+  --p2p-ink-muted: #5C5850;
+  --p2p-ink-faint: #847E73;
+  --p2p-accent: #191816;
+  --p2p-accent-fg: #F7F5EF;
+  --p2p-teal: #266674;
+  --p2p-teal-bg: #E2EEF0;
+  --p2p-terracotta: #A84A28;
+  --p2p-terracotta-bg: #F6E6DE;
+  --p2p-sage: #2D6A4F;
+  --p2p-sage-bg: #E3EFE8;
+  --p2p-espresso: #1D1C19;
+  --p2p-espresso-border: #33302A;
+  --p2p-espresso-text: #E6E1D6;
+}
 
-  code, pre, .font-mono {
-    font-family: 'JetBrains Mono', monospace;
-    font-variant-numeric: tabular-nums;
-  }
+body {
+  background-color: var(--p2p-canvas);
+  color: var(--p2p-ink);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+code, pre, .font-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.font-editorial {
+  font-family: "Newsreader", Georgia, serif;
+}
+
+.font-mono-tech {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-.editorial-card {
-  background-color: #F7FBFE;
-  border: 1px solid #B7D3E3;
-  border-radius: 0.125rem;
+.p2p-card {
+  background-color: var(--p2p-surface);
+  border: 1px solid var(--p2p-border);
+  border-radius: 6px;
 }
 
-.editorial-modal-surface {
-  background-color: rgba(247, 251, 254, 0.88);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid #B7D3E3;
-  border-radius: 0.125rem;
+.p2p-chrome-bar {
+  background-color: var(--p2p-chrome);
+  border-bottom: 1px solid var(--p2p-border);
 }
 
-.editorial-pill {
-  background-color: #D2E6F2;
-  border: 1px solid #B7D3E3;
-  border-radius: 0.125rem;
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 0.75rem;
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: #0B2031;
-}
-
-.editorial-btn-primary {
-  background-color: #0B3C5D;
-  color: #F7FBFE;
-  border: 1px solid #0B3C5D;
-  border-radius: 0.125rem;
-  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.editorial-btn-primary:hover:not(:disabled) {
-  background-color: #0284C7;
-  border-color: #0284C7;
-}
-
-.editorial-btn-secondary {
-  background-color: transparent;
-  color: #0B2031;
-  border: 1px solid #6E97B0;
-  border-radius: 0.125rem;
-  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.editorial-btn-secondary:hover:not(:disabled) {
-  background-color: #D2E6F2;
-}
-
-.espresso-well {
-  background-color: #071929;
-  color: #E6F4FA;
-  border: 1px solid #0B3C5D;
-  border-radius: 0.125rem;
+.p2p-code-well {
+  background-color: var(--p2p-espresso);
+  border: 1px solid var(--p2p-espresso-border);
+  color: var(--p2p-espresso-text);
+  border-radius: 6px;
 }

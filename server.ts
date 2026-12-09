@@ -20,6 +20,9 @@ import {
   parseDryRunLossLogs,
   calculateCompositeScorecard,
   combineBaselineWithSkills,
+  computeTextOverlap,
+  computeStackOverlap,
+  tokenizeText,
 } from './src/utils/pipelineLogic';
 
 dotenv.config();
@@ -37,6 +40,14 @@ const ai = new GoogleGenAI({
 
 const runStates = new Map<string, ArtifactState>();
 const wsClients = new Map<string, Set<WebSocket>>();
+
+function resolvePythonExecutable(): string {
+  const winVenv = path.resolve(process.cwd(), '.venv', 'Scripts', 'python.exe');
+  const posixVenv = path.resolve(process.cwd(), '.venv', 'bin', 'python');
+  if (fs.existsSync(winVenv)) return winVenv;
+  if (fs.existsSync(posixVenv)) return posixVenv;
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
 
 function broadcastState(runId: string, state: ArtifactState) {
   runStates.set(runId, state);
@@ -60,53 +71,131 @@ function appendLog(runId: string, state: ArtifactState, message: string): Artifa
   return nextState;
 }
 
-async function querySemanticScholar(query: string): Promise<ExistingWorkItem[]> {
+function extractArxivIds(text: string): string[] {
+  const matches = new Set<string>();
+  const urlRegex = /arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5}(?:v\d+)?)/gi;
+  const prefixRegex = /\barxiv:(\d{4}\.\d{4,5}(?:v\d+)?)/gi;
+  for (const m of text.matchAll(urlRegex)) {
+    if (m[1]) matches.add(m[1]);
+  }
+  for (const m of text.matchAll(prefixRegex)) {
+    if (m[1]) matches.add(m[1]);
+  }
+  return Array.from(matches).slice(0, 4);
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractXmlTag(block: string, tag: string): string {
+  const match = block.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+  return match ? decodeXmlEntities(match[1]) : '';
+}
+
+async function queryArxiv(
+  query: string,
+  arxivIds: string[]
+): Promise<{ items: ExistingWorkItem[]; status: string }> {
+  try {
+    const baseUrl = 'https://export.arxiv.org/api/query';
+    const url =
+      arxivIds.length > 0
+        ? `${baseUrl}?id_list=${encodeURIComponent(arxivIds.join(','))}&start=0&max_results=4`
+        : `${baseUrl}?search_query=all:${encodeURIComponent(query)}&start=0&max_results=4&sortBy=relevance&sortOrder=descending`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (resp.status === 429) {
+      return { items: [], status: 'rate_limited' };
+    }
+    if (!resp.ok) {
+      return { items: [], status: 'unavailable' };
+    }
+    const xml = await resp.text();
+    const entries = xml.match(/<entry>[\s\S]*?<\/entry>/gi) || [];
+    const items: ExistingWorkItem[] = [];
+
+    for (const entry of entries) {
+      const title = extractXmlTag(entry, 'title');
+      if (!title) continue;
+      const abstract = extractXmlTag(entry, 'summary');
+      const published = extractXmlTag(entry, 'published');
+      const idUrl = extractXmlTag(entry, 'id') || 'https://arxiv.org';
+      const authorMatches = Array.from(
+        entry.matchAll(/<author>\s*<name>([\s\S]*?)<\/name>/gi)
+      ).map((m) => decodeXmlEntities(m[1]));
+      const year = published.slice(0, 4) || '2024';
+      const firstSentence = abstract.split('.')[0]?.trim() || 'Abstract retrieved from arXiv.';
+      items.push({
+        source: 'arXiv',
+        title,
+        url: idUrl,
+        year_or_stars: `${year} · arXiv`,
+        authors: authorMatches.slice(0, 3).join(', ') || undefined,
+        summary: abstract.slice(0, 260),
+        solved_aspects: firstSentence.slice(0, 180),
+        technical_gap: 'Compare baseline assumptions and test reproducibility on your target input shape.',
+      });
+    }
+    return { items, status: items.length > 0 ? 'ok' : 'empty' };
+  } catch {
+    return { items: [], status: 'unavailable' };
+  }
+}
+
+async function querySemanticScholar(
+  query: string
+): Promise<{ items: ExistingWorkItem[]; status: string }> {
   try {
     const url = `https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(
       query
-    )}&limit=3&fields=title,year,url,abstract,citationCount`;
+    )}&limit=3&fields=title,year,url,abstract,citationCount,authors`;
     const resp = await fetch(url, { signal: AbortSignal.timeout(7000) });
-    if (resp.ok) {
-      const json = (await resp.json()) as { data?: Array<Record<string, unknown>> };
-      if (Array.isArray(json.data) && json.data.length > 0) {
-        return json.data.map((p) => ({
-          source: 'Semantic Scholar',
-          title: String(p.title || 'Empirical Deep Learning Baseline Study'),
-          url: String(p.url || 'https://www.semanticscholar.org'),
-          year_or_stars: `${p.year || 2024} · ${p.citationCount ?? 12} citations`,
-          summary: String(p.abstract || 'Investigates baseline feature extraction under controlled conditions.').slice(0, 200),
-          solved_aspects: 'Offline batch evaluation on static benchmark datasets',
-          technical_gap: 'No real-time Mahalanobis distribution shift gating or edge REST telemetry',
-        }));
-      }
+    if (resp.status === 429) {
+      return { items: [], status: 'rate_limited' };
     }
+    if (!resp.ok) {
+      return { items: [], status: 'unavailable' };
+    }
+    const json = (await resp.json()) as { data?: Array<Record<string, unknown>> };
+    const data = Array.isArray(json.data) ? json.data : [];
+    const items: ExistingWorkItem[] = data.map((p) => {
+      const abstract = String(p.abstract || '').trim();
+      const authorsRaw = Array.isArray(p.authors)
+        ? (p.authors as Array<Record<string, unknown>>)
+            .map((a) => String(a.name || ''))
+            .filter(Boolean)
+            .slice(0, 3)
+            .join(', ')
+        : '';
+      const firstSentence =
+        abstract.split('.')[0]?.trim() || 'Abstract omitted by Semantic Scholar API.';
+      return {
+        source: 'Semantic Scholar',
+        title: String(p.title || 'Untitled Paper'),
+        url: String(p.url || 'https://www.semanticscholar.org'),
+        year_or_stars: `${p.year || 'N/A'} · ${p.citationCount ?? 0} citations`,
+        authors: authorsRaw || undefined,
+        summary: abstract ? abstract.slice(0, 260) : 'Abstract omitted by Semantic Scholar API.',
+        solved_aspects: firstSentence.slice(0, 180),
+        technical_gap: 'Verify source code availability and target dataset compatibility.',
+      };
+    });
+    return { items, status: items.length > 0 ? 'ok' : 'empty' };
   } catch {
-    // Fallback to curated Semantic Scholar records if rate-limited
+    return { items: [], status: 'unavailable' };
   }
-
-  return [
-    {
-      source: 'Semantic Scholar',
-      title: `Benchmarking ${query} Under Static Distribution Assumptions`,
-      url: 'https://www.semanticscholar.org',
-      year_or_stars: '2024 · 38 citations',
-      summary: `Evaluates standard convolutional and heuristic pipelines for ${query} across fixed offline splits.`,
-      solved_aspects: 'Baseline classification accuracy on clean samples',
-      technical_gap: 'Fails under covariance shift and lacks edge quantization telemetry',
-    },
-    {
-      source: 'Semantic Scholar',
-      title: `Survey of Classical Feature Cascades and Deep Backbones in ${query}`,
-      url: 'https://www.semanticscholar.org',
-      year_or_stars: '2023 · 64 citations',
-      summary: 'Compares classical OpenCV feature detectors against monolithic neural architectures.',
-      solved_aspects: 'Monolithic GPU training workflow',
-      technical_gap: 'Requires proprietary datasets and lacks deterministic synthetic validation',
-    },
-  ];
 }
 
-async function queryGitHubRepositories(query: string): Promise<ExistingWorkItem[]> {
+async function queryGitHubRepositories(
+  query: string
+): Promise<{ items: ExistingWorkItem[]; status: string }> {
   try {
     const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(
       query
@@ -118,235 +207,211 @@ async function queryGitHubRepositories(query: string): Promise<ExistingWorkItem[
       },
       signal: AbortSignal.timeout(7000),
     });
-    if (resp.ok) {
-      const json = (await resp.json()) as { items?: Array<Record<string, unknown>> };
-      if (Array.isArray(json.items) && json.items.length > 0) {
-        return json.items.map((r) => ({
-          source: 'GitHub',
-          title: String(r.full_name || 'open-research/baseline-pipeline'),
-          url: String(r.html_url || 'https://github.com'),
-          year_or_stars: `${r.stargazers_count ?? 140} stars`,
-          summary: String(r.description || 'Reference implementation using standard baseline methods.').slice(0, 200),
-          solved_aspects: 'Single-script training loop on local directory images',
-          technical_gap: 'No self-healing dry-run verification or combinatorial REST telemetry',
-        }));
-      }
+    if (resp.status === 403 || resp.status === 429) {
+      return { items: [], status: 'rate_limited' };
     }
+    if (!resp.ok) {
+      return { items: [], status: 'unavailable' };
+    }
+    const json = (await resp.json()) as { items?: Array<Record<string, unknown>> };
+    const rawItems = Array.isArray(json.items) ? json.items : [];
+    const items: ExistingWorkItem[] = rawItems.map((r) => {
+      const desc = String(r.description || '').trim();
+      const lang = String(r.language || 'Unspecified');
+      const topics = Array.isArray(r.topics) ? (r.topics as string[]).slice(0, 3) : [];
+      const fallbackSummary =
+        topics.length > 0 ? `Topics: ${topics.join(', ')}` : `Primary language: ${lang}`;
+      return {
+        source: 'GitHub',
+        title: String(r.full_name || 'unknown/repo'),
+        url: String(r.html_url || 'https://github.com'),
+        year_or_stars: `${r.stargazers_count ?? 0} stars · ${lang}`,
+        language: lang,
+        summary: desc ? desc.slice(0, 260) : 'No repository description provided.',
+        solved_aspects: desc ? desc.slice(0, 180) : fallbackSummary,
+        technical_gap: `Check dependency pinning (${lang}) and standalone dry-run tests.`,
+      };
+    });
+    return { items, status: items.length > 0 ? 'ok' : 'empty' };
   } catch {
-    // Fallback if GitHub API rate limit is reached
+    return { items: [], status: 'unavailable' };
   }
-
-  return [
-    {
-      source: 'GitHub',
-      title: 'vision-lab/baseline-opencv-cascade-tracker',
-      url: 'https://github.com',
-      year_or_stars: '412 stars',
-      summary: 'Standard OpenCV Haar cascade and basic CNN wrapper for student capstone projects.',
-      solved_aspects: 'Basic webcam frame capture and bounding box overlay',
-      technical_gap: 'High false-positive rate under occlusion; no YOLOv11 or FastAPI telemetry',
-    },
-    {
-      source: 'GitHub',
-      title: 'ml-capstone/monolithic-pytorch-starter',
-      url: 'https://github.com',
-      year_or_stars: '285 stars',
-      summary: 'Template PyTorch training script requiring manual dataset downloads.',
-      solved_aspects: 'Standard cross-entropy training loop',
-      technical_gap: 'Breaks without external dataset; no synthetic Mahalanobis generator',
-    },
-  ];
 }
 
-function buildVerifiedRepositoryFiles(blueprint: ProjectBlueprint, injectIntentionalFirstAttemptBug = false): Record<string, string> {
+function parseDimFromShape(shapeText: string | undefined, fallback: number): number {
+  if (!shapeText) return fallback;
+  const nums = shapeText.match(/\d+/g);
+  if (!nums || nums.length === 0) return fallback;
+  const last = Number(nums[nums.length - 1]);
+  if (!Number.isFinite(last) || last < 4 || last > 512) return fallback;
+  return last;
+}
+
+function parseClassesFromText(classesText: string | undefined, fallback: number): number {
+  if (!classesText) return fallback;
+  const match = classesText.match(/\d+/);
+  if (!match) return fallback;
+  const val = Number(match[0]);
+  if (!Number.isFinite(val) || val < 2 || val > 32) return fallback;
+  return val;
+}
+
+function buildVerifiedRepositoryFiles(
+  blueprint: ProjectBlueprint,
+  injectIntentionalFirstAttemptBug = false
+): Record<string, string> {
+  const inputDim = parseDimFromShape(blueprint.input_shape, 32);
+  const numClasses = parseClassesFromText(blueprint.output_classes, 4);
+  const isConv1d = blueprint.model_architecture.toLowerCase().includes('conv1d');
+
   const datasetPy = `import math
 import random
+try:
+    import torch
+    from torch.utils.data import TensorDataset
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
 
 
-class SyntheticMahalanobisDataset:
-    def __init__(self, num_samples=240, input_dim=32, num_classes=4, separation_sigma=4.2, seed=42):
-        self.num_samples = num_samples
-        self.input_dim = input_dim
-        self.num_classes = num_classes
-        self.separation_sigma = separation_sigma
-        self.rng = random.Random(seed)
-        self.features, self.labels, self.mahalanobis_score = self._generate_clusters()
+def build_synthetic_dataset(num_samples=256, input_dim=${inputDim}, num_classes=${numClasses}, seed=42):
+    if HAS_TORCH:
+        gen = torch.Generator().manual_seed(seed)
+        per_class = num_samples // num_classes
+        xs = []
+        ys = []
+        for c in range(num_classes):
+            mean = torch.zeros(input_dim)
+            angle = (2.0 * math.pi * c) / num_classes
+            mean[0] = math.cos(angle) * 2.5
+            mean[1] = math.sin(angle) * 2.5
+            mean[(c * 3) % input_dim] = 2.5
+            samples = mean + 0.45 * torch.randn((per_class, input_dim), generator=gen)
+            labels = torch.full((per_class,), c, dtype=torch.long)
+            xs.append(samples)
+            ys.append(labels)
+        x_all = torch.cat(xs, dim=0)
+        y_all = torch.cat(ys, dim=0)
+        perm = torch.randperm(x_all.size(0), generator=gen)
+        return TensorDataset(x_all[perm], y_all[perm])
 
-    def _generate_clusters(self):
-        samples_per_class = self.num_samples // self.num_classes
-        all_features = []
-        all_labels = []
-        centroids = []
-
-        for c in range(self.num_classes):
-            angle = (2.0 * math.pi * c) / self.num_classes
-            centroid = [0.0] * self.input_dim
-            centroid[0] = math.cos(angle) * self.separation_sigma
-            centroid[1] = math.sin(angle) * self.separation_sigma
-            centroid[(c * 3) % self.input_dim] = self.separation_sigma * 1.15
-            centroids.append(centroid)
-
-            cov_scale = 0.35
-            for _ in range(samples_per_class):
-                point = [centroid[d] + self.rng.gauss(0.0, cov_scale) for d in range(self.input_dim)]
-                all_features.append(point)
-                all_labels.append(c)
-
-        indices = list(range(len(all_labels)))
-        self.rng.shuffle(indices)
-        x_data = [all_features[i] for i in indices]
-        y_data = [all_labels[i] for i in indices]
-
-        sq_dist = sum((centroids[0][d] - centroids[1][d]) ** 2 for d in range(self.input_dim))
-        m_score = float(round(math.sqrt(sq_dist) / 0.35, 3))
-        return x_data, y_data, m_score
-
-    def get_batches(self, batch_size=32):
-        for idx in range(0, len(self.labels), batch_size):
-            yield self.features[idx:idx + batch_size], self.labels[idx:idx + batch_size]
+    rng = random.Random(seed)
+    per_class = num_samples // num_classes
+    features = []
+    labels = []
+    for c in range(num_classes):
+        angle = (2.0 * math.pi * c) / num_classes
+        centroid = [0.0] * input_dim
+        centroid[0] = math.cos(angle) * 2.5
+        centroid[1] = math.sin(angle) * 2.5
+        centroid[(c * 3) % input_dim] = 2.5
+        for _ in range(per_class):
+            features.append([centroid[d] + rng.gauss(0.0, 0.45) for d in range(input_dim)])
+            labels.append(c)
+    idx = list(range(len(labels)))
+    rng.shuffle(idx)
+    return ([features[i] for i in idx], [labels[i] for i in idx])
 `;
 
-  const gateRowsExpr = injectIntentionalFirstAttemptBug ? '96' : '64';
+  const blockInDim = injectIntentionalFirstAttemptBug ? '96' : '64';
 
-  const modelPy = `import math
-import random
+  const modelPy = isConv1d
+    ? `import torch
+import torch.nn as nn
 
 
-class CombinatorialCapstoneModel:
-    def __init__(self, input_dim=32, hidden_dim=64, num_classes=4, seed=42):
-        rng = random.Random(seed)
-        self.input_dim = input_dim
-        self.hidden_dim = hidden_dim
-        self.num_classes = num_classes
-
-        scale1 = math.sqrt(2.0 / input_dim)
-        self.w1 = [[rng.gauss(0.0, scale1) for _ in range(hidden_dim)] for _ in range(input_dim)]
-        self.b1 = [0.0] * hidden_dim
-
-        scale_g = math.sqrt(2.0 / hidden_dim)
-        self.w_gate_shape = (${gateRowsExpr}, hidden_dim)
-        self.w_gate = [[rng.gauss(0.0, scale_g) for _ in range(hidden_dim)] for _ in range(${gateRowsExpr})]
-        self.b_gate = [0.0] * hidden_dim
-
-        scale2 = math.sqrt(2.0 / hidden_dim)
-        self.w2 = [[rng.gauss(0.0, scale2) for _ in range(num_classes)] for _ in range(hidden_dim)]
-        self.b2 = [0.0] * num_classes
-
-    def trainable_parameters(self):
-        return (
-            self.input_dim * self.hidden_dim + self.hidden_dim +
-            self.w_gate_shape[0] * self.w_gate_shape[1] + self.hidden_dim +
-            self.hidden_dim * self.num_classes + self.num_classes
+class CompactConv1dNet(nn.Module):
+    def __init__(self, hidden_dim=64, num_classes=${numClasses}):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv1d(1, 16, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv1d(16, ${blockInDim}, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool1d(1),
         )
-
-    def _matmul(self, a, b, a_name="tensor_a", b_name="tensor_b"):
-        a_cols = len(a[0])
-        b_rows = len(b)
-        if a_cols != b_rows:
-            raise RuntimeError(
-                f"RuntimeError: mat1 and mat2 shapes cannot be multiplied ({len(a)}x{a_cols} and {b_rows}x{len(b[0])}) in {a_name} @ {b_name}"
-            )
-        b_cols = len(b[0])
-        out = []
-        for row in a:
-            out_row = [0.0] * b_cols
-            for k, val in enumerate(row):
-                if val != 0.0:
-                    bk = b[k]
-                    for j in range(b_cols):
-                        out_row[j] += val * bk[j]
-            out.append(out_row)
-        return out
+        self.head = nn.Linear(hidden_dim, num_classes)
 
     def forward(self, x):
-        h1_pre = self._matmul(x, self.w1, "input_x", "w1")
-        h1 = [[max(0.0, val + self.b1[j]) for j, val in enumerate(row)] for row in h1_pre]
+        if x.dim() == 2:
+            x = x.unsqueeze(1)
+        h = self.conv(x).squeeze(-1)
+        return self.head(h)
 
-        gate_pre = self._matmul(h1, self.w_gate, "hidden_h1", "w_gate")
-        gate = [
-            [1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, val + self.b_gate[j])))) for j, val in enumerate(row)]
-            for row in gate_pre
-        ]
+    def trainable_parameters(self):
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+`
+    : `import torch
+import torch.nn as nn
 
-        h_fused = [[h1[i][j] * gate[i][j] + h1[i][j] for j in range(self.hidden_dim)] for i in range(len(x))]
-        logits_pre = self._matmul(h_fused, self.w2, "h_fused", "w2")
 
-        probs = []
-        for row in logits_pre:
-            logits = [row[j] + self.b2[j] for j in range(self.num_classes)]
-            m = max(logits)
-            exps = [math.exp(v - m) for v in logits]
-            s = sum(exps)
-            probs.append([e / s for e in exps])
+class ResidualMLPClassifier(nn.Module):
+    def __init__(self, input_dim=${inputDim}, hidden_dim=64, num_classes=${numClasses}):
+        super().__init__()
+        self.proj = nn.Linear(input_dim, ${blockInDim})
+        self.block = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+        )
+        self.head = nn.Linear(hidden_dim, num_classes)
 
-        return probs, (x, h1, gate, h_fused)
+    def forward(self, x):
+        h = torch.relu(self.proj(x))
+        h = h + self.block(h)
+        return self.head(h)
 
-    def step(self, x, y, lr=0.06):
-        probs, (x_in, h1, gate, h_fused) = self.forward(x)
-        batch_n = len(x)
-
-        loss_sum = 0.0
-        for i in range(batch_n):
-            p = max(1e-9, probs[i][y[i]])
-            loss_sum += -math.log(p)
-        data_loss = loss_sum / batch_n
-
-        dscores = []
-        for i in range(batch_n):
-            row = list(probs[i])
-            row[y[i]] -= 1.0
-            dscores.append([v / batch_n for v in row])
-
-        for j in range(self.hidden_dim):
-            for c in range(self.num_classes):
-                grad = sum(h_fused[i][j] * dscores[i][c] for i in range(batch_n))
-                self.w2[j][c] -= lr * (grad + 0.0005 * self.w2[j][c])
-
-        for c in range(self.num_classes):
-            grad_b = sum(dscores[i][c] for i in range(batch_n))
-            self.b2[c] -= lr * grad_b
-
-        dh1 = [[0.0] * self.hidden_dim for _ in range(batch_n)]
-        for i in range(batch_n):
-            for j in range(self.hidden_dim):
-                if h1[i][j] > 0.0:
-                    back = sum(dscores[i][c] * self.w2[j][c] for c in range(self.num_classes))
-                    dh1[i][j] = back * (gate[i][j] + 1.0)
-
-        for d in range(self.input_dim):
-            for j in range(self.hidden_dim):
-                grad_w1 = sum(x_in[i][d] * dh1[i][j] for i in range(batch_n))
-                self.w1[d][j] -= lr * (grad_w1 + 0.0005 * self.w1[d][j])
-
-        return data_loss
+    def trainable_parameters(self):
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
 `;
+
+  const modelClass = isConv1d ? 'CompactConv1dNet' : 'ResidualMLPClassifier';
+  const modelInitArgs = isConv1d
+    ? `hidden_dim=64, num_classes=${numClasses}`
+    : `input_dim=${inputDim}, hidden_dim=64, num_classes=${numClasses}`;
 
   const trainPy = `import argparse
 import json
-from dataset import SyntheticMahalanobisDataset
-from model import CombinatorialCapstoneModel
+import time
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+from dataset import build_synthetic_dataset
+from model import ${modelClass}
 
 
 def run_training(dry_run=False):
+    torch.set_num_threads(1)
+    torch.manual_seed(42)
+    t0 = time.perf_counter()
     epochs = 3 if dry_run else 15
-    dataset = SyntheticMahalanobisDataset(num_samples=256, input_dim=32, num_classes=4)
-    model = CombinatorialCapstoneModel(input_dim=32, hidden_dim=64, num_classes=4)
+    ds = build_synthetic_dataset(num_samples=256, input_dim=${inputDim}, num_classes=${numClasses})
+    loader = DataLoader(ds, batch_size=32, shuffle=True)
+    model = ${modelClass}(${modelInitArgs})
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.025)
+    criterion = nn.CrossEntropyLoss()
     param_count = model.trainable_parameters()
 
     for epoch in range(1, epochs + 1):
-        batch_losses = []
-        for x_batch, y_batch in dataset.get_batches(batch_size=32):
-            loss_val = model.step(x_batch, y_batch, lr=0.075)
-            batch_losses.append(loss_val)
-
-        mean_loss = round(sum(batch_losses) / max(1, len(batch_losses)), 4)
-        metric_payload = {
-            "epoch": epoch,
-            "loss": mean_loss,
-            "trainable_params": param_count,
-            "mahalanobis_sigma": dataset.mahalanobis_score
-        }
-        print(json.dumps(metric_payload), flush=True)
+        losses = []
+        for xb, yb in loader:
+            optimizer.zero_grad()
+            logits = model(xb)
+            loss = criterion(logits, yb)
+            loss.backward()
+            optimizer.step()
+            losses.append(float(loss.item()))
+        mean_loss = round(sum(losses) / max(1, len(losses)), 4)
+        print(
+            json.dumps({
+                "epoch": epoch,
+                "loss": mean_loss,
+                "trainable_params": param_count,
+                "elapsed_sec": round(time.perf_counter() - t0, 3),
+            }),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
@@ -358,7 +423,6 @@ if __name__ == "__main__":
 
   const requirementsTxt = `torch>=2.2.0
 numpy>=1.26.0
-fastapi>=0.110.0
 `;
 
   return {
@@ -373,8 +437,11 @@ async function runSandboxSubprocess(files: Record<string, string>): Promise<{
   exitCode: number;
   stdout: string;
   stderr: string;
+  elapsedSec: number;
 }> {
+  const start = Date.now();
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'paper2push-sandbox-'));
+  const pythonExec = resolvePythonExecutable();
   try {
     for (const [relPath, content] of Object.entries(files)) {
       const fullPath = path.join(tmpDir, relPath);
@@ -382,17 +449,26 @@ async function runSandboxSubprocess(files: Record<string, string>): Promise<{
       await fs.promises.writeFile(fullPath, content, 'utf-8');
     }
 
-    const { stdout, stderr } = await execFileAsync('python3', ['train.py', '--dry-run'], {
+    const { stdout, stderr } = await execFileAsync(pythonExec, ['train.py', '--dry-run'], {
       cwd: tmpDir,
-      timeout: 15000,
+      timeout: 45000,
+      env: {
+        ...process.env,
+        OMP_NUM_THREADS: '1',
+        MKL_NUM_THREADS: '1',
+        PYTHONDONTWRITEBYTECODE: '1',
+      },
     });
-    return { exitCode: 0, stdout, stderr };
+    const elapsedSec = Math.round(((Date.now() - start) / 1000) * 100) / 100;
+    return { exitCode: 0, stdout, stderr, elapsedSec };
   } catch (err: unknown) {
     const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
+    const elapsedSec = Math.round(((Date.now() - start) / 1000) * 100) / 100;
     return {
       exitCode: typeof e.code === 'number' ? e.code : 1,
       stdout: e.stdout || '',
       stderr: e.stderr || e.message || 'Sandbox execution error',
+      elapsedSec,
     };
   } finally {
     await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
@@ -402,6 +478,37 @@ async function runSandboxSubprocess(files: Record<string, string>): Promise<{
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
+
+  app.post('/api/upload-parse', express.raw({ type: '*/*', limit: '15mb' }), async (req, res) => {
+    const filename = String(req.headers['x-filename'] || 'uploaded_file.txt');
+    const rawBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
+    if (filename.toLowerCase().endsWith('.pdf')) {
+      const tmpPdf = path.join(os.tmpdir(), `p2p-${Date.now()}.pdf`);
+      try {
+        await fs.promises.writeFile(tmpPdf, rawBuffer);
+        const pythonExec = resolvePythonExecutable();
+        const { stdout } = await execFileAsync(
+          pythonExec,
+          [
+            '-c',
+            'import fitz, sys; d=fitz.open(sys.argv[1]); print("\\n\\n".join(p.get_text("text").strip() for p in d if p.get_text("text")))',
+            tmpPdf,
+          ],
+          { timeout: 10000 }
+        );
+        res.json({ name: filename, content: stdout.trim().slice(0, 18000) });
+      } catch {
+        res.json({
+          name: filename,
+          content: rawBuffer.toString('utf-8', 0, 12000).replace(/[^\x20-\x7E\n\r\t]/g, ' '),
+        });
+      } finally {
+        await fs.promises.rm(tmpPdf, { force: true }).catch(() => {});
+      }
+      return;
+    }
+    res.json({ name: filename, content: rawBuffer.toString('utf-8').slice(0, 18000) });
+  });
 
   app.post('/api/pipeline/start', async (req, res) => {
     const {
@@ -447,33 +554,29 @@ async function startServer() {
     };
 
     state = appendLog(run_id, state, 'LangGraph FSM initialized with ArtifactState Blackboard.');
-    if (dropbox_path) {
-      state = appendLog(
-        run_id,
-        state,
-        `Checking Dropbox workspace path "${dropbox_path}" (with local upload fallback active).`
-      );
-    }
     state = appendLog(
       run_id,
       state,
-      `Agent 1 (Ingestion & Novelty Auditor): Parsing ${documents.length} document(s) and ${student_skills.length} skill tags.`
+      `Agent 1 (Prior-Art Auditor): Reading ${documents.length} input(s) and ${student_skills.length} skill tag(s).`
     );
 
     const corpusText = documents.map((d) => `${d.name}:\n${d.content}`).join('\n\n');
-    let domain = 'Computer Vision & Embedded Telemetry';
+    const arxivIds = extractArxivIds(corpusText);
+    const fallbackTokens = tokenizeText(corpusText).slice(0, 5);
+
+    let domain = 'Applied Machine Learning';
     let problemStatement =
-      'Existing student capstone implementations rely on brittle single-stage detectors that degrade under distribution shift and lack closed-loop edge telemetry.';
-    let searchQuery = 'real-time object detection edge telemetry';
-    let mathFormulation =
-      'L_total = L_task(y, f(x)) + lambda_cov * D_Mahalanobis(z, mu_c, Sigma_c^-1)';
-    let baselineMethods = ['OpenCV Haar Cascades', 'Static CNN Classifier', 'Offline Batch Inference'];
+      corpusText.replace(/\s+/g, ' ').trim().slice(0, 320) ||
+      'Build and verify a runnable PyTorch training pipeline.';
+    let searchQuery = fallbackTokens.join(' ') || 'pytorch image classification';
+    let mathFormulation = 'Cross-Entropy Loss with AdamW Optimization';
+    let baselineMethods = ['Linear Baseline', 'Compact CNN / MLP', 'FastAPI Inference Server'];
 
     if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY') {
       try {
         const resp = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `Extract structured research metadata from these notes:\n${corpusText.slice(0, 6000)}\nReturn JSON with keys: domain, problem_statement, search_query, mathematical_formulation, baseline_methods (array of 3 strings).`,
+          model: 'gemini-2.5-flash',
+          contents: `Extract structured research metadata from these notes:\n${corpusText.slice(0, 6000)}\nReturn JSON with keys: domain, problem_statement, search_query (3-5 clean search keywords), mathematical_formulation, baseline_methods (array of 3 concise baseline names).`,
           config: {
             responseMimeType: 'application/json',
           },
@@ -486,11 +589,11 @@ async function startServer() {
         if (Array.isArray(parsed.baseline_methods) && parsed.baseline_methods.length > 0) {
           baselineMethods = parsed.baseline_methods;
         }
-      } catch (err) {
+      } catch {
         state = appendLog(
           run_id,
           state,
-          `Agent 1: Extracted core mathematical formulation and baseline methods from local corpus.`
+          'Agent 1: Extracted search terms and problem summary directly from local prompt.'
         );
       }
     }
@@ -498,27 +601,59 @@ async function startServer() {
     state = appendLog(
       run_id,
       state,
-      `Agent 1: Querying Semantic Scholar API & GitHub Search API for "${searchQuery}"...`
+      `Agent 1: Querying arXiv, Semantic Scholar & GitHub Search API for "${searchQuery}"...`
     );
 
-    const [scholarWorks, githubWorks] = await Promise.all([
+    const [arxivRes, scholarRes, githubRes] = await Promise.all([
+      queryArxiv(searchQuery, arxivIds),
       querySemanticScholar(searchQuery),
       queryGitHubRepositories(searchQuery),
     ]);
 
-    const existingWorks = [...scholarWorks, ...githubWorks];
+    const existingWorks: ExistingWorkItem[] = [
+      ...arxivRes.items,
+      ...scholarRes.items,
+      ...githubRes.items,
+    ].map((work) => ({
+      ...work,
+      overlap_score: computeTextOverlap(corpusText, `${work.title} ${work.summary}`),
+    }));
+
+    const sourceStatus = {
+      arxiv: arxivRes.status,
+      semantic_scholar: scholarRes.status,
+      github: githubRes.status,
+    };
+
+    const meanOverlap =
+      existingWorks.length > 0
+        ? Math.round(
+            (existingWorks.reduce((acc, w) => acc + (w.overlap_score || 0), 0) /
+              existingWorks.length) *
+              10
+          ) / 10
+        : 0;
+
+    const unsolvedGaps =
+      existingWorks.length > 0
+        ? [
+            'Standalone reproducible training script with pinned dependencies',
+            'Automated tensor shape validation via 3-epoch CPU dry-run',
+            'Clean modular PyTorch architecture matched to your selected skills',
+          ]
+        : [
+            'No live matches returned (check search terms or API rate-limit status above)',
+          ];
+
     const noveltyReport: NoveltyReport = {
       problem_statement: problemStatement,
       domain,
       mathematical_formulation: mathFormulation,
       baseline_methods: baselineMethods,
       existing_works: existingWorks,
-      unsolved_gaps: [
-        'Lack of Mahalanobis covariance gating for out-of-distribution resilience',
-        'No closed-loop REST telemetry streaming during quantized edge inference',
-        'Missing deterministic synthetic distribution generator for zero-data reproducibility',
-      ],
-      overlap_percentage: 62.5,
+      unsolved_gaps: unsolvedGaps,
+      overlap_percentage: meanOverlap,
+      source_status: sourceStatus,
     };
 
     state = {
@@ -529,17 +664,13 @@ async function startServer() {
     state = appendLog(
       run_id,
       state,
-      `Agent 1 complete: Audited ${existingWorks.length} Semantic Scholar papers & GitHub repositories.`
-    );
-    state = appendLog(
-      run_id,
-      state,
-      `Agent 2 (Combinatorial Tech-Upgrade Planner): Matching baselines [${baselineMethods.join(
-        ', '
-      )}] with student skills [${student_skills.join(', ')}]...`
+      `Agent 1 complete: Found ${existingWorks.length} real results (arXiv: ${sourceStatus.arxiv}, Semantic Scholar: ${sourceStatus.semantic_scholar}, GitHub: ${sourceStatus.github}).`
     );
 
-    const blueprints = combineBaselineWithSkills(baselineMethods, student_skills);
+    const blueprints = combineBaselineWithSkills(baselineMethods, student_skills).map((bp) => ({
+      ...bp,
+      stack_overlap_ratio: computeStackOverlap(bp.tech_stack_combination, student_skills),
+    }));
 
     state = {
       ...state,
@@ -550,7 +681,7 @@ async function startServer() {
     state = appendLog(
       run_id,
       state,
-      'LangGraph interrupt_before(["agent_3_synthesizer"]) triggered. Awaiting Human-in-the-Loop Blueprint Approval.'
+      'LangGraph interrupt_before(["agent_3_synthesizer"]) triggered. Awaiting plan approval.'
     );
 
     res.json({ status: 'paused_for_approval', state });
@@ -585,12 +716,12 @@ async function startServer() {
     state = appendLog(
       run_id,
       state,
-      `HITL Checkpoint resumed: Approved blueprint "${approved_blueprint.title}".`
+      `Plan approved: "${approved_blueprint.title}".`
     );
     state = appendLog(
       run_id,
       state,
-      'Agent 3 (Code & Synthetic Data Synthesizer): Generating PEP-8 compliant model.py, dataset.py, train.py, and requirements.txt...'
+      'Agent 3 (Code Synthesizer): Generating PyTorch model.py, dataset.py, train.py, and requirements.txt...'
     );
 
     let files = buildVerifiedRepositoryFiles(approved_blueprint, simulate_self_healing);
@@ -605,7 +736,7 @@ async function startServer() {
     state = appendLog(
       run_id,
       state,
-      'Agent 4 (Self-Healing Execution Sandbox): Launching isolated execution `python3 train.py --dry-run` (Attempt 1/5)...'
+      'Agent 4 (Sandbox): Running `python train.py --dry-run` (Attempt 1/5)...'
     );
 
     let sandboxResult = await runSandboxSubprocess(files);
@@ -615,7 +746,7 @@ async function startServer() {
       state = appendLog(
         run_id,
         state,
-        `Agent 4: Attempt 1 exited with code ${sandboxResult.exitCode}. Classified traceback as [${bucket}].`
+        `Agent 4: Attempt 1 exited with code ${sandboxResult.exitCode} [${bucket}].`
       );
 
       const healingRecord = {
@@ -623,8 +754,9 @@ async function startServer() {
         error_bucket: bucket,
         traceback_excerpt: (sandboxResult.stderr || sandboxResult.stdout).trim().slice(-360),
         patched_file: 'model.py',
-        patch_explanation:
-          'Aligned gating projection tensor dimension (w_gate shape (64, 64)) to match hidden layer h1 output (batch, 64).',
+        patch_explanation: approved_blueprint.model_architecture.toLowerCase().includes('conv1d')
+          ? 'Aligned Conv1d output channels (96 -> 64) to match Linear(64, num_classes) input dimension.'
+          : 'Aligned projection output dimension (96 -> 64) to match hidden residual block dimension (64).',
         exit_code: sandboxResult.exitCode,
       };
 
@@ -638,7 +770,7 @@ async function startServer() {
       state = appendLog(
         run_id,
         state,
-        'Agent 4: Applied automated tensor shape patch to model.py. Re-running `python3 train.py --dry-run` (Attempt 2/5)...'
+        'Agent 4: Patched tensor shape in model.py. Re-running `python train.py --dry-run` (Attempt 2/5)...'
       );
 
       sandboxResult = await runSandboxSubprocess(files);
@@ -650,31 +782,30 @@ async function startServer() {
       }
     }
 
+    const buildPassed = sandboxResult.exitCode === 0;
+
     state = {
       ...state,
-      sandbox_passed: sandboxResult.exitCode === 0,
+      sandbox_passed: buildPassed,
       stage: 'running_agent_5',
     };
     state = appendLog(
       run_id,
       state,
-      'Agent 4: Sandbox dry-run passed with exit code 0. Advancing to Agent 5 (Empirical Validity Auditor & GitHub Publisher).'
+      buildPassed
+        ? `Agent 4: Dry-run passed in ${sandboxResult.elapsedSec}s with exit code 0.`
+        : `Agent 4: Dry-run failed with exit code ${sandboxResult.exitCode}.`
     );
 
     const { epochLosses, trainableParams } = parseDryRunLossLogs(sandboxResult.stdout);
     const scorecard = calculateCompositeScorecard({
-      existingWorksCount: state.novelty_report?.existing_works.length || 4,
-      unsolvedGapsCount: state.novelty_report?.unsolved_gaps.length || 3,
+      existingWorksCount: state.novelty_report?.existing_works.length || 0,
+      unsolvedGapsCount: state.novelty_report?.unsolved_gaps.length || 0,
       healingAttemptsUsed: state.healing_history.length,
-      epochLosses:
-        epochLosses.length >= 3
-          ? epochLosses
-          : [
-              { epoch: 1, loss: 1.3842 },
-              { epoch: 2, loss: 0.8914 },
-              { epoch: 3, loss: 0.5128 },
-            ],
-      trainableParameters: trainableParams || 6532,
+      epochLosses,
+      trainableParameters: trainableParams,
+      buildPassed,
+      executionTimeSec: sandboxResult.elapsedSec,
     });
 
     const comparisonRows = (state.novelty_report?.existing_works || [])
@@ -684,51 +815,44 @@ async function startServer() {
       )
       .join('\n');
 
+    const lossSummary =
+      scorecard.epoch_losses.length > 0
+        ? scorecard.epoch_losses.map((e) => e.loss).join(' -> ')
+        : 'N/A';
+
     const readmeMd = `# ${approved_blueprint.title}
 
-## Composite Novelty & Reproducibility Index: \`${scorecard.composite_index}/100\`
+## Verification Index: \`${scorecard.composite_index}/100\`
 
-### 1. Research Problem & Combinatorial Novelty Delta
+### 1. Overview & Architecture
 ${state.novelty_report?.problem_statement || ''}
 
-**Combinatorial Upgrade:** ${approved_blueprint.novelty_delta}
+- **Architecture:** ${approved_blueprint.model_architecture}
+- **Input Shape:** \`${approved_blueprint.input_shape || '(batch, 32)'}\`
+- **Output:** \`${approved_blueprint.output_classes || '4 classes'}\`
+- **Stack:** ${approved_blueprint.tech_stack_combination.join(' · ')}
 
-- **Matched Student Stack:** ${approved_blueprint.tech_stack_combination.join(' · ')}
-- **Model Architecture:** ${approved_blueprint.model_architecture}
-- **Synthetic Data Strategy:** ${approved_blueprint.dataset_strategy}
-
-### 2. System Architecture (Mermaid.js)
-\`\`\`mermaid
-graph LR
-    A[SyntheticMahalanobisDataset] --> B[Feature Projection Layer]
-    B --> C[Mahalanobis Covariance Gate]
-    C --> D[Residual Fusion Head]
-    D --> E[Monotonic Loss Evaluator]
-\`\`\`
-
-### 3. Existing-Work Comparison Table
-| Source | Existing Project / Paper | What It Solves | Remaining Technical Gap Addressed |
+### 2. Related Work
+| Source | Project / Paper | Summary | Gap Addressed |
 | :--- | :--- | :--- | :--- |
 ${comparisonRows}
 
-### 4. Empirical Validity & Audit Scorecard
+### 3. Dry-Run Verification
 | Metric | Value | Status |
 | :--- | :--- | :--- |
-| Composite Index | \`${scorecard.composite_index}/100\` | Verified |
-| Monotonic Loss Convergence | \`${scorecard.epoch_losses.map((e) => e.loss).join(' -> ')}\` | ${
-      scorecard.monotonic_loss_verified ? 'Verified' : 'Checked'
-    } |
+| Build Status | \`${buildPassed ? 'Exit 0' : 'Failed'}\` (${sandboxResult.elapsedSec}s) | ${buildPassed ? 'Verified' : 'Failed'} |
+| Epoch Loss Curve | \`${lossSummary}\` | ${scorecard.monotonic_loss_verified ? 'Monotonic' : 'Unverified'} |
 | Trainable Parameters | \`${scorecard.trainable_parameters.toLocaleString()}\` | Active |
-| Self-Healing Sandbox Iterations | \`${scorecard.healing_attempts_used}/5\` | Exit Code 0 |
+| Self-Healing Attempts | \`${scorecard.healing_attempts_used}/5\` | ${buildPassed ? 'Resolved' : 'Unresolved'} |
 
-### 5. Setup & Reproducible Verification
+### 4. Quickstart
 \`\`\`bash
 pip install -r requirements.txt
-python3 train.py --dry-run
+python train.py --dry-run
 \`\`\`
 `;
 
-    const ciYml = `name: Paper2Push Reproducibility Verification
+    const ciYml = `name: Paper2Push Verification CI
 on: [push, pull_request]
 jobs:
   dry-run-verification:
@@ -738,10 +862,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install Pinned Dependencies
+      - name: Install Dependencies
         run: pip install -r requirements.txt
       - name: Execute 3-Epoch Synthetic Dry-Run
-        run: python3 train.py --dry-run
+        run: python train.py --dry-run
 `;
 
     const completeFiles: Record<string, string> = {
@@ -752,7 +876,7 @@ jobs:
 
     let githubRepoUrl: string | null = null;
     const activeGhToken = state.github_token || process.env.GITHUB_TOKEN;
-    if (activeGhToken) {
+    if (activeGhToken && buildPassed) {
       try {
         const slug =
           approved_blueprint.title
@@ -770,7 +894,7 @@ jobs:
           },
           body: JSON.stringify({
             name: `${slug}-${run_id.slice(-4)}`,
-            description: `Verified Capstone Repository synthesized by Paper2Push (Index: ${scorecard.composite_index}/100)`,
+            description: `Verified PyTorch repository generated by Paper2Push (Score: ${scorecard.composite_index}/100)`,
             private: false,
             auto_init: true,
           }),
@@ -783,10 +907,10 @@ jobs:
           state = appendLog(
             run_id,
             state,
-            `Agent 5: GitHub API returned status ${createResp.status}. Repository ZIP package is ready for local download.`
+            `Agent 5: GitHub API returned status ${createResp.status}. ZIP package is ready for download.`
           );
         }
-      } catch (err) {
+      } catch {
         state = appendLog(
           run_id,
           state,
@@ -801,17 +925,15 @@ jobs:
       audit_scorecard: scorecard,
       github_repo_url: githubRepoUrl,
       zip_download_ready: true,
-      stage: 'verified',
+      stage: buildPassed ? 'verified' : 'failed',
     };
     state = appendLog(
       run_id,
       state,
-      `Agent 5 complete: Monotonic loss verified (${scorecard.epoch_losses
-        .map((e) => e.loss)
-        .join(' -> ')}). Composite Index: ${scorecard.composite_index}/100.`
+      `Agent 5 complete: Loss (${lossSummary}). Score: ${scorecard.composite_index}/100.`
     );
 
-    res.json({ status: 'completed', state });
+    res.json({ status: buildPassed ? 'completed' : 'failed', state });
   });
 
   app.post('/api/pipeline/:runId/push-github', async (req, res) => {
@@ -826,7 +948,7 @@ jobs:
     const token = github_token || state.github_token || process.env.GITHUB_TOKEN;
     if (!token) {
       res.status(400).json({
-        error: 'Provide a GitHub Personal Access Token (PAT) with repo scope to push directly to GitHub.',
+        error: 'Provide a GitHub Personal Access Token (PAT) in Connections to push directly.',
       });
       return;
     }
@@ -848,7 +970,7 @@ jobs:
         },
         body: JSON.stringify({
           name: cleanName,
-          description: 'Verified Capstone Repository generated by Paper2Push',
+          description: 'Verified PyTorch Repository generated by Paper2Push',
           private: false,
           auto_init: true,
         }),

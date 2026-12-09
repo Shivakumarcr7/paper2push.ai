@@ -6,6 +6,8 @@ import {
   isMonotonicDecreasing,
   calculateCompositeScorecard,
   combineBaselineWithSkills,
+  computeStackOverlap,
+  computeTextOverlap,
 } from './pipelineLogic';
 
 test('classifyTracebackError routes tracebacks into the 4 error buckets', () => {
@@ -46,8 +48,8 @@ test('parseDryRunLossLogs extracts JSON step metrics and monotonic loss verifica
   );
 });
 
-test('calculateCompositeScorecard produces bounded 0-100 index', () => {
-  const scorecard = calculateCompositeScorecard({
+test('calculateCompositeScorecard produces bounded 0-100 index and gates failed builds', () => {
+  const passed = calculateCompositeScorecard({
     existingWorksCount: 4,
     unsolvedGapsCount: 3,
     healingAttemptsUsed: 1,
@@ -57,13 +59,26 @@ test('calculateCompositeScorecard produces bounded 0-100 index', () => {
       { epoch: 3, loss: 0.45 },
     ],
     trainableParameters: 6532,
+    buildPassed: true,
   });
 
-  assert.equal(scorecard.monotonic_loss_verified, true);
-  assert.ok(scorecard.composite_index >= 80 && scorecard.composite_index <= 100);
+  assert.equal(passed.monotonic_loss_verified, true);
+  assert.ok(passed.composite_index >= 80 && passed.composite_index <= 100);
+
+  const failed = calculateCompositeScorecard({
+    existingWorksCount: 4,
+    unsolvedGapsCount: 3,
+    healingAttemptsUsed: 1,
+    epochLosses: [],
+    trainableParameters: 0,
+    buildPassed: false,
+  });
+  assert.equal(failed.build_stability_score, 0);
+  assert.equal(failed.convergence_score, 0);
+  assert.equal(failed.monotonic_loss_verified, false);
 });
 
-test('combineBaselineWithSkills produces 3 ranked blueprints tailored to student skills', () => {
+test('combineBaselineWithSkills computes deterministic stack overlap and tailored plans', () => {
   const blueprints = combineBaselineWithSkills(
     ['OpenCV Haar Cascades', 'Static Frame Thresholding', 'Offline Inference'],
     ['Python', 'YOLO', 'FastAPI', 'PyTorch']
@@ -73,4 +88,7 @@ test('combineBaselineWithSkills produces 3 ranked blueprints tailored to student
   assert.equal(blueprints[0].rank, 1);
   assert.ok(blueprints[0].title.includes('YOLOv11'));
   assert.ok(blueprints[0].title.includes('FastAPI'));
+  assert.equal(blueprints[0].stack_overlap_ratio, 1);
+  assert.equal(computeStackOverlap(['PyTorch', 'ROS2'], ['PyTorch']), 0.5);
+  assert.ok(computeTextOverlap('pytorch image classifier', 'pytorch image classifier benchmark') > 50);
 });
